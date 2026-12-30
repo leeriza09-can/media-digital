@@ -1,0 +1,639 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection /workspaces/{workspaceId} (ID: ws_{ownerUid}) -> name: string (<=120), institutionName: string (<=120),
+//   mainGoal: string (<=400), ownerId: string (<=128, immutable), ownerName: string (<=120),
+//   memberUids: list<string> (1..25, unique), kepalaUids: list<string> (1..10, unique, subset of memberUids),
+//   settings: map (exact 13 keys, bounded string lists <=50 & joined <=5000, checkboxLabels length 7, fieldLabels exact 7 keys, ideaCharLimit int 10..200),
+//   createdAt: string (<=40, immutable), updatedAt: string (<=40).
+// - Subcollection /workspaces/{workspaceId}/members/{memberUid} -> uid: string (== memberUid, immutable),
+//   displayName: string (<=120), role: 'tim_media' | 'kepala', joinedAt: string (<=40, immutable). (PII-free)
+// - Collection /workspaceInvites/{inviteId} (ID: {workspaceId}__{inviteeEmail}) -> workspaceId: string (immutable),
+//   workspaceName: string (<=120), ownerId: string (immutable), ownerName: string (<=120), inviteeEmail: lowercase email (<=160, immutable, non-self),
+//   role: 'tim_media' | 'kepala', createdAt: string (<=40, immutable).
+// - Subcollection /workspaces/{workspaceId}/posts/{postId} -> postNumber: int (1..9999), contentPillar/format/goal/status/idea(<=500)/caption/cta/hashtags/notes/customText2/date/time strings (bounded),
+//   checks: list<bool> (length 7), approvalStatus: 'MENUNGGU'|'DISETUJUI'|'PERLU_REVISI', kepalaNotes/reviewedByUid/reviewedByName/reviewedAt strings (consistent with approvalStatus),
+//   createdByUid/createdByName/createdAt (immutable), updatedByUid/updatedByName/updatedAt.
+// - Subcollection /workspaces/{workspaceId}/importantDates/{dateId} -> itemNumber: int (1..9999), date/time/event strings,
+//   createdByUid/createdByName/createdAt (immutable), updatedAt.
+// - Subcollection /workspaces/{workspaceId}/ideas/{ideaId} -> ideaNumber: int (1..9999), contentPillar/format/goal/idea(<=500)/linksToInspo/promotedPostId strings,
+//   used: bool, createdByUid/createdByName/createdAt (immutable), updatedAt.
+//
+// Access Matrix:
+// - /workspaces/{workspaceId}: get/list: workspace members; create: signed-in user with workspaceId == 'ws_' + request.auth.uid as sole owner/member/kepala;
+//   update: owner (settings, metadata, role toggle, member removal) OR email-verified invitee self-joining with owner/timestamp match and atomic invite deletion (!existsAfter);
+//   delete: denied (prevents orphaned subcollections and workspace ID reuse).
+// - /workspaces/{workspaceId}/members/{memberUid}: get/list: workspace members; create: self-register once in memberUids (kepala role requires membership in kepalaUids);
+//   update: owner (role/displayName) OR member self (displayName only, role immutable); delete: owner (non-self).
+// - /workspaceInvites/{inviteId}: get/list/delete: invite owner OR email-verified invitee; create/update: workspace owner with deterministic ID, non-self invitee, and immutable core fields.
+// - /workspaces/{workspaceId}/posts/{postId}: get/list: workspace members; create: workspace members (approval locked to MENUNGGU unless Kepala with consistent reviewer attribution);
+//   update: Kepala (all mutable fields with consistent reviewer attribution) OR Tim Media on non-approved posts (content fields only) OR Tim Media on approved posts (operational status/checks only, or content edits resetting approvalStatus to MENUNGGU and clearing reviewer stamp);
+//   delete: post creator OR Kepala.
+// - /workspaces/{workspaceId}/importantDates/{dateId}: get/list/create/update: workspace members; delete: creator OR Kepala.
+// - /workspaces/{workspaceId}/ideas/{ideaId}: get/list/create/update: workspace members; delete: creator OR Kepala.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isAuthenticated()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidStringList(items, maxItems, maxTotalChars) {
+      return items is list
+        && items.size() <= maxItems
+        && (items.size() == 0 || items.join('|').size() <= maxTotalChars);
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 160
+        && email == email.lower()
+        && email.matches("^[a-z0-9._%+-]+@[a-z0-9.-]+[.][a-z]{2,}$");
+    }
+
+    function isValidRole(role) {
+      return role == 'tim_media' || role == 'kepala';
+    }
+
+    function workspaceExists(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId));
+    }
+
+    function getWorkspaceData(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)).data;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isAuthenticated()
+        && workspaceExists(workspaceId)
+        && request.auth.uid in getWorkspaceData(workspaceId).memberUids;
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isAuthenticated()
+        && workspaceExists(workspaceId)
+        && getWorkspaceData(workspaceId).ownerId == request.auth.uid;
+    }
+
+    function isWorkspaceKepala(workspaceId) {
+      return isAuthenticated()
+        && workspaceExists(workspaceId)
+        && (getWorkspaceData(workspaceId).ownerId == request.auth.uid
+          || request.auth.uid in getWorkspaceData(workspaceId).kepalaUids);
+    }
+
+    function isValidFieldLabels(fl) {
+      return fl is map
+        && fl.keys().hasAll(['status', 'caption', 'cta', 'hashtags', 'copyPaste', 'notes', 'customText2'])
+        && fl.keys().hasOnly(['status', 'caption', 'cta', 'hashtags', 'copyPaste', 'notes', 'customText2'])
+        && isBoundedString(fl.status, 50)
+        && isBoundedString(fl.caption, 50)
+        && isBoundedString(fl.cta, 50)
+        && isBoundedString(fl.hashtags, 50)
+        && isBoundedString(fl.copyPaste, 50)
+        && isBoundedString(fl.notes, 50)
+        && isBoundedString(fl.customText2, 50);
+    }
+
+    function isValidCheckboxLabels(labels) {
+      return labels is list
+        && labels.size() == 7
+        && isBoundedString(labels[0], 30)
+        && isBoundedString(labels[1], 30)
+        && isBoundedString(labels[2], 30)
+        && isBoundedString(labels[3], 30)
+        && isBoundedString(labels[4], 30)
+        && isBoundedString(labels[5], 30)
+        && isBoundedString(labels[6], 30);
+    }
+
+    function isValidSettings(s) {
+      return s is map
+        && s.keys().hasAll([
+          'contentPillars',
+          'formats',
+          'goals',
+          'statuses',
+          'includePillarInCalendar',
+          'includeFormatInCalendar',
+          'includeGoalInCalendar',
+          'fieldLabels',
+          'checkboxLabels',
+          'ideaCharLimit',
+          'calendarStartDate',
+          'highlightDate',
+          'addExtraLineSpace'
+        ])
+        && s.keys().hasOnly([
+          'contentPillars',
+          'formats',
+          'goals',
+          'statuses',
+          'includePillarInCalendar',
+          'includeFormatInCalendar',
+          'includeGoalInCalendar',
+          'fieldLabels',
+          'checkboxLabels',
+          'ideaCharLimit',
+          'calendarStartDate',
+          'highlightDate',
+          'addExtraLineSpace'
+        ])
+        && isValidStringList(s.contentPillars, 50, 5000)
+        && isValidStringList(s.formats, 50, 5000)
+        && isValidStringList(s.goals, 50, 5000)
+        && isValidStringList(s.statuses, 50, 5000)
+        && s.includePillarInCalendar is bool
+        && s.includeFormatInCalendar is bool
+        && s.includeGoalInCalendar is bool
+        && s.addExtraLineSpace is bool
+        && isValidFieldLabels(s.fieldLabels)
+        && isValidCheckboxLabels(s.checkboxLabels)
+        && s.ideaCharLimit is int
+        && s.ideaCharLimit >= 10
+        && s.ideaCharLimit <= 200
+        && isBoundedString(s.calendarStartDate, 20)
+        && isBoundedString(s.highlightDate, 20);
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+          'name',
+          'institutionName',
+          'mainGoal',
+          'ownerId',
+          'ownerName',
+          'memberUids',
+          'kepalaUids',
+          'settings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name',
+          'institutionName',
+          'mainGoal',
+          'ownerId',
+          'ownerName',
+          'memberUids',
+          'kepalaUids',
+          'settings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isNonEmptyString(data.name, 120)
+        && isNonEmptyString(data.institutionName, 120)
+        && isBoundedString(data.mainGoal, 400)
+        && isNonEmptyString(data.ownerId, 128)
+        && isBoundedString(data.ownerName, 120)
+        && data.memberUids is list
+        && data.memberUids.size() >= 1
+        && data.memberUids.size() <= 25
+        && data.memberUids.toSet().size() == data.memberUids.size()
+        && data.kepalaUids is list
+        && data.kepalaUids.size() >= 1
+        && data.kepalaUids.size() <= 10
+        && data.kepalaUids.toSet().size() == data.kepalaUids.size()
+        && data.ownerId in data.memberUids
+        && data.ownerId in data.kepalaUids
+        && data.memberUids.hasAll(data.kepalaUids)
+        && isValidSettings(data.settings)
+        && isNonEmptyString(data.createdAt, 40)
+        && isNonEmptyString(data.updatedAt, 40);
+    }
+
+    function isInvitedSelfJoin(workspaceId) {
+      return hasVerifiedEmail()
+        && !(request.auth.uid in resource.data.memberUids)
+        && exists(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower()))
+        && !existsAfter(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower()))
+        && get(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower())).data.workspaceId == workspaceId
+        && get(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower())).data.ownerId == resource.data.ownerId
+        && get(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower())).data.createdAt >= resource.data.createdAt
+        && get(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower())).data.inviteeEmail == request.auth.token.email.lower()
+        && request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
+        && request.resource.data.memberUids.toSet() == resource.data.memberUids.toSet().union([request.auth.uid].toSet())
+        && (
+          (get(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower())).data.role == 'tim_media'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          || (get(/databases/$(database)/documents/workspaceInvites/$(workspaceId + '__' + request.auth.token.email.lower())).data.role == 'kepala'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'kepalaUids', 'updatedAt'])
+            && !(request.auth.uid in resource.data.kepalaUids)
+            && request.resource.data.kepalaUids.size() == resource.data.kepalaUids.size() + 1
+            && request.resource.data.kepalaUids.toSet() == resource.data.kepalaUids.toSet().union([request.auth.uid].toSet()))
+        );
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'joinedAt'])
+        && isNonEmptyString(data.uid, 128)
+        && isNonEmptyString(data.displayName, 120)
+        && isValidRole(data.role)
+        && isNonEmptyString(data.joinedAt, 40);
+    }
+
+    function isValidWorkspaceInvite(data) {
+      return data.keys().hasAll([
+          'workspaceId',
+          'workspaceName',
+          'ownerId',
+          'ownerName',
+          'inviteeEmail',
+          'role',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'workspaceId',
+          'workspaceName',
+          'ownerId',
+          'ownerName',
+          'inviteeEmail',
+          'role',
+          'createdAt'
+        ])
+        && isNonEmptyString(data.workspaceId, 128)
+        && isNonEmptyString(data.workspaceName, 120)
+        && isNonEmptyString(data.ownerId, 128)
+        && isBoundedString(data.ownerName, 120)
+        && isValidEmail(data.inviteeEmail)
+        && isValidRole(data.role)
+        && isNonEmptyString(data.createdAt, 40);
+    }
+
+    function isValidChecks(checks) {
+      return checks is list
+        && checks.size() == 7
+        && checks[0] is bool
+        && checks[1] is bool
+        && checks[2] is bool
+        && checks[3] is bool
+        && checks[4] is bool
+        && checks[5] is bool
+        && checks[6] is bool;
+    }
+
+    function isConsistentReviewMetadata(data) {
+      return (data.approvalStatus == 'MENUNGGU'
+          && data.reviewedByUid == ''
+          && data.reviewedByName == ''
+          && data.reviewedAt == '')
+        || (data.approvalStatus in ['DISETUJUI', 'PERLU_REVISI']
+          && isNonEmptyString(data.reviewedByUid, 128)
+          && isNonEmptyString(data.reviewedByName, 120)
+          && isNonEmptyString(data.reviewedAt, 40));
+    }
+
+    function isKepalaAttributedReview(data) {
+      return (data.approvalStatus == 'MENUNGGU'
+          && data.reviewedByUid == ''
+          && data.reviewedByName == ''
+          && data.reviewedAt == '')
+        || (data.approvalStatus in ['DISETUJUI', 'PERLU_REVISI']
+          && data.reviewedByUid == request.auth.uid
+          && isNonEmptyString(data.reviewedByName, 120)
+          && isNonEmptyString(data.reviewedAt, 40));
+    }
+
+    function isValidContentPost(data) {
+      return data.keys().hasAll([
+          'postNumber',
+          'contentPillar',
+          'format',
+          'goal',
+          'idea',
+          'date',
+          'time',
+          'status',
+          'caption',
+          'cta',
+          'hashtags',
+          'notes',
+          'customText2',
+          'checks',
+          'approvalStatus',
+          'kepalaNotes',
+          'reviewedByUid',
+          'reviewedByName',
+          'reviewedAt',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'postNumber',
+          'contentPillar',
+          'format',
+          'goal',
+          'idea',
+          'date',
+          'time',
+          'status',
+          'caption',
+          'cta',
+          'hashtags',
+          'notes',
+          'customText2',
+          'checks',
+          'approvalStatus',
+          'kepalaNotes',
+          'reviewedByUid',
+          'reviewedByName',
+          'reviewedAt',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.postNumber is int
+        && data.postNumber >= 1
+        && data.postNumber <= 9999
+        && isBoundedString(data.contentPillar, 120)
+        && isBoundedString(data.format, 120)
+        && isBoundedString(data.goal, 120)
+        && isNonEmptyString(data.idea, 500)
+        && isBoundedString(data.date, 20)
+        && isBoundedString(data.time, 20)
+        && isBoundedString(data.status, 80)
+        && isBoundedString(data.caption, 4000)
+        && isBoundedString(data.cta, 600)
+        && isBoundedString(data.hashtags, 1000)
+        && isBoundedString(data.notes, 1500)
+        && isBoundedString(data.customText2, 1500)
+        && isValidChecks(data.checks)
+        && data.approvalStatus in ['MENUNGGU', 'DISETUJUI', 'PERLU_REVISI']
+        && isBoundedString(data.kepalaNotes, 1500)
+        && isBoundedString(data.reviewedByUid, 128)
+        && isBoundedString(data.reviewedByName, 120)
+        && isBoundedString(data.reviewedAt, 40)
+        && isConsistentReviewMetadata(data)
+        && isNonEmptyString(data.createdByUid, 128)
+        && isBoundedString(data.createdByName, 120)
+        && isNonEmptyString(data.updatedByUid, 128)
+        && isBoundedString(data.updatedByName, 120)
+        && isNonEmptyString(data.createdAt, 40)
+        && isNonEmptyString(data.updatedAt, 40);
+    }
+
+    function isValidImportantDate(data) {
+      return data.keys().hasAll([
+          'itemNumber',
+          'date',
+          'time',
+          'event',
+          'createdByUid',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'itemNumber',
+          'date',
+          'time',
+          'event',
+          'createdByUid',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.itemNumber is int
+        && data.itemNumber >= 1
+        && data.itemNumber <= 9999
+        && isNonEmptyString(data.date, 20)
+        && isBoundedString(data.time, 20)
+        && isNonEmptyString(data.event, 300)
+        && isNonEmptyString(data.createdByUid, 128)
+        && isBoundedString(data.createdByName, 120)
+        && isNonEmptyString(data.createdAt, 40)
+        && isNonEmptyString(data.updatedAt, 40);
+    }
+
+    function isValidBrainDumpIdea(data) {
+      return data.keys().hasAll([
+          'ideaNumber',
+          'contentPillar',
+          'format',
+          'goal',
+          'idea',
+          'linksToInspo',
+          'used',
+          'promotedPostId',
+          'createdByUid',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ideaNumber',
+          'contentPillar',
+          'format',
+          'goal',
+          'idea',
+          'linksToInspo',
+          'used',
+          'promotedPostId',
+          'createdByUid',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ideaNumber is int
+        && data.ideaNumber >= 1
+        && data.ideaNumber <= 9999
+        && isBoundedString(data.contentPillar, 120)
+        && isBoundedString(data.format, 120)
+        && isBoundedString(data.goal, 120)
+        && isNonEmptyString(data.idea, 500)
+        && isBoundedString(data.linksToInspo, 1000)
+        && data.used is bool
+        && isBoundedString(data.promotedPostId, 128)
+        && isNonEmptyString(data.createdByUid, 128)
+        && isBoundedString(data.createdByName, 120)
+        && isNonEmptyString(data.createdAt, 40)
+        && isNonEmptyString(data.updatedAt, 40);
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get, list: if isAuthenticated()
+        && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isAuthenticated()
+        && workspaceId == 'ws_' + request.auth.uid
+        && isValidWorkspace(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.memberUids == [request.auth.uid]
+        && request.resource.data.kepalaUids == [request.auth.uid];
+
+      allow update: if isAuthenticated()
+        && isValidWorkspace(request.resource.data)
+        && (
+          (resource.data.ownerId == request.auth.uid
+            && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+            && resource.data.memberUids.hasAll(request.resource.data.memberUids))
+          || isInvitedSelfJoin(workspaceId)
+        );
+
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow get, list: if isWorkspaceMember(workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && isValidWorkspaceMember(request.resource.data)
+          && memberUid == request.auth.uid
+          && request.resource.data.uid == request.auth.uid
+          && (request.resource.data.role == 'tim_media'
+            || isWorkspaceKepala(workspaceId));
+
+        allow update: if isWorkspaceMember(workspaceId)
+          && isValidWorkspaceMember(request.resource.data)
+          && areImmutableFieldsUnchanged(['uid', 'joinedAt'])
+          && (
+            (isWorkspaceOwner(workspaceId)
+              && (memberUid != request.auth.uid || request.resource.data.role == 'kepala'))
+            || (memberUid == request.auth.uid
+              && areImmutableFieldsUnchanged(['uid', 'role', 'joinedAt']))
+          );
+
+        allow delete: if isWorkspaceOwner(workspaceId)
+          && memberUid != request.auth.uid;
+      }
+
+      match /posts/{postId} {
+        allow get, list: if isWorkspaceMember(workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && isValidContentPost(request.resource.data)
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.updatedByUid == request.auth.uid
+          && (
+            (request.resource.data.approvalStatus == 'MENUNGGU'
+              && request.resource.data.kepalaNotes == ''
+              && request.resource.data.reviewedByUid == ''
+              && request.resource.data.reviewedByName == ''
+              && request.resource.data.reviewedAt == '')
+            || (isWorkspaceKepala(workspaceId)
+              && isKepalaAttributedReview(request.resource.data))
+          );
+
+        allow update: if isWorkspaceMember(workspaceId)
+          && isValidContentPost(request.resource.data)
+          && areImmutableFieldsUnchanged(['createdByUid', 'createdByName', 'createdAt'])
+          && request.resource.data.updatedByUid == request.auth.uid
+          && (
+            (isWorkspaceKepala(workspaceId)
+              && isKepalaAttributedReview(request.resource.data))
+            || (resource.data.approvalStatus != 'DISETUJUI'
+              && areImmutableFieldsUnchanged([
+                'approvalStatus',
+                'kepalaNotes',
+                'reviewedByUid',
+                'reviewedByName',
+                'reviewedAt'
+              ]))
+            || (resource.data.approvalStatus == 'DISETUJUI'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'status',
+                'checks',
+                'updatedByUid',
+                'updatedByName',
+                'updatedAt'
+              ]))
+            || (resource.data.approvalStatus == 'DISETUJUI'
+              && request.resource.data.approvalStatus == 'MENUNGGU'
+              && request.resource.data.reviewedByUid == ''
+              && request.resource.data.reviewedByName == ''
+              && request.resource.data.reviewedAt == ''
+              && areImmutableFieldsUnchanged(['kepalaNotes']))
+          );
+
+        allow delete: if isWorkspaceMember(workspaceId)
+          && (resource.data.createdByUid == request.auth.uid
+            || isWorkspaceKepala(workspaceId));
+      }
+
+      match /importantDates/{dateId} {
+        allow get, list: if isWorkspaceMember(workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && isValidImportantDate(request.resource.data)
+          && request.resource.data.createdByUid == request.auth.uid;
+
+        allow update: if isWorkspaceMember(workspaceId)
+          && isValidImportantDate(request.resource.data)
+          && areImmutableFieldsUnchanged(['createdByUid', 'createdByName', 'createdAt']);
+
+        allow delete: if isWorkspaceMember(workspaceId)
+          && (resource.data.createdByUid == request.auth.uid
+            || isWorkspaceKepala(workspaceId));
+      }
+
+      match /ideas/{ideaId} {
+        allow get, list: if isWorkspaceMember(workspaceId);
+
+        allow create: if isWorkspaceMember(workspaceId)
+          && isValidBrainDumpIdea(request.resource.data)
+          && request.resource.data.createdByUid == request.auth.uid;
+
+        allow update: if isWorkspaceMember(workspaceId)
+          && isValidBrainDumpIdea(request.resource.data)
+          && areImmutableFieldsUnchanged(['createdByUid', 'createdByName', 'createdAt']);
+
+        allow delete: if isWorkspaceMember(workspaceId)
+          && (resource.data.createdByUid == request.auth.uid
+            || isWorkspaceKepala(workspaceId));
+      }
+    }
+
+    match /workspaceInvites/{inviteId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.ownerId == request.auth.uid
+          || (hasVerifiedEmail()
+            && resource.data.inviteeEmail == request.auth.token.email.lower()));
+
+      allow create: if isAuthenticated()
+        && isValidWorkspaceInvite(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && isWorkspaceOwner(request.resource.data.workspaceId)
+        && !(hasVerifiedEmail()
+          && request.resource.data.inviteeEmail == request.auth.token.email.lower())
+        && inviteId == request.resource.data.workspaceId + '__' + request.resource.data.inviteeEmail;
+
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isWorkspaceOwner(resource.data.workspaceId)
+        && isValidWorkspaceInvite(request.resource.data)
+        && areImmutableFieldsUnchanged(['workspaceId', 'ownerId', 'inviteeEmail', 'createdAt']);
+
+      allow delete: if isAuthenticated()
+        && (resource.data.ownerId == request.auth.uid
+          || (hasVerifiedEmail()
+            && resource.data.inviteeEmail == request.auth.token.email.lower()));
+    }
+  }
+}

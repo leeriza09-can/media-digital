@@ -1,0 +1,26 @@
+node_modules/
+.env
+.env.*
+dist/
+.vite/
+*.log
+
+# Environment / host home directory files
+upload/
+.gemini/
+.android/
+.gradle/
+.cache/
+.config/
+.local/
+.npm/
+.bun/
+.ssh/
+.gnupg/
+.bashrc
+.bash_logout
+.bash_history
+.profile
+.gitconfig
+.wget-hsts
+.lesshst

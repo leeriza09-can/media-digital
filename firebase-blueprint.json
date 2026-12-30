@@ -1,0 +1,230 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Shared Media Digital workspace holding team membership UIDs, Main Goal, and customizable Social Media Content Calendar settings (PII-free).",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "institutionName": { "type": "string", "maxLength": 120 },
+        "mainGoal": { "type": "string", "maxLength": 400 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "memberUids": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 128 },
+          "maxItems": 25
+        },
+        "kepalaUids": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 128 },
+          "maxItems": 10
+        },
+        "settings": {
+          "type": "object",
+          "description": "Customizable calendar settings from the template (Content Pillars, Formats, Goals, Statuses, Checkbox labels, Field labels, Idea char limit, Calendar start/highlight dates)."
+        },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "name",
+        "institutionName",
+        "mainGoal",
+        "ownerId",
+        "ownerName",
+        "memberUids",
+        "kepalaUids",
+        "settings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "PII-free member profile inside a Media Digital workspace storing displayName and role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["tim_media", "kepala"] },
+        "joinedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "displayName", "role", "joinedAt"]
+    },
+    "WorkspaceInvite": {
+      "title": "WorkspaceInvite",
+      "description": "Invitation created by a workspace owner allowing an email-verified Tim Media or Kepala member to join the workspace.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 128 },
+        "workspaceName": { "type": "string", "maxLength": 120 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "inviteeEmail": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["tim_media", "kepala"] },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "workspaceId",
+        "workspaceName",
+        "ownerId",
+        "ownerName",
+        "inviteeEmail",
+        "role",
+        "createdAt"
+      ]
+    },
+    "ContentPost": {
+      "title": "ContentPost",
+      "description": "A scheduled social media content item in Jadwal Konten with approval workflow for Kepala.",
+      "type": "object",
+      "properties": {
+        "postNumber": { "type": "integer", "minimum": 1, "maximum": 9999 },
+        "contentPillar": { "type": "string", "maxLength": 120 },
+        "format": { "type": "string", "maxLength": 120 },
+        "goal": { "type": "string", "maxLength": 120 },
+        "idea": { "type": "string", "maxLength": 500 },
+        "date": { "type": "string", "maxLength": 20 },
+        "time": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "maxLength": 80 },
+        "caption": { "type": "string", "maxLength": 4000 },
+        "cta": { "type": "string", "maxLength": 600 },
+        "hashtags": { "type": "string", "maxLength": 1000 },
+        "notes": { "type": "string", "maxLength": 1500 },
+        "customText2": { "type": "string", "maxLength": 1500 },
+        "checks": {
+          "type": "array",
+          "items": { "type": "boolean" },
+          "minItems": 7,
+          "maxItems": 7
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["MENUNGGU", "DISETUJUI", "PERLU_REVISI"]
+        },
+        "kepalaNotes": { "type": "string", "maxLength": 1500 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 120 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "postNumber",
+        "contentPillar",
+        "format",
+        "goal",
+        "idea",
+        "date",
+        "time",
+        "status",
+        "caption",
+        "cta",
+        "hashtags",
+        "notes",
+        "customText2",
+        "checks",
+        "approvalStatus",
+        "kepalaNotes",
+        "reviewedByUid",
+        "reviewedByName",
+        "reviewedAt",
+        "createdByUid",
+        "createdByName",
+        "updatedByUid",
+        "updatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ImportantDate": {
+      "title": "ImportantDate",
+      "description": "An important date or event listed in Other Important Dates and displayed in the 12-week calendar.",
+      "type": "object",
+      "properties": {
+        "itemNumber": { "type": "integer", "minimum": 1, "maximum": 9999 },
+        "date": { "type": "string", "maxLength": 20 },
+        "time": { "type": "string", "maxLength": 20 },
+        "event": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "itemNumber",
+        "date",
+        "time",
+        "event",
+        "createdByUid",
+        "createdByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BrainDumpIdea": {
+      "title": "BrainDumpIdea",
+      "description": "A content idea in Idea Brain Dump with inspiration links and Used status.",
+      "type": "object",
+      "properties": {
+        "ideaNumber": { "type": "integer", "minimum": 1, "maximum": 9999 },
+        "contentPillar": { "type": "string", "maxLength": 120 },
+        "format": { "type": "string", "maxLength": 120 },
+        "goal": { "type": "string", "maxLength": 120 },
+        "idea": { "type": "string", "maxLength": 500 },
+        "linksToInspo": { "type": "string", "maxLength": 1000 },
+        "used": { "type": "boolean" },
+        "promotedPostId": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ideaNumber",
+        "contentPillar",
+        "format",
+        "goal",
+        "idea",
+        "linksToInspo",
+        "used",
+        "promotedPostId",
+        "createdByUid",
+        "createdByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": "Workspace",
+      "description": "Media Digital team workspaces with settings and role membership UIDs."
+    },
+    "/workspaces/{workspaceId}/members/{memberUid}": {
+      "schema": "WorkspaceMember",
+      "description": "PII-free member display records within a workspace."
+    },
+    "/workspaceInvites/{inviteId}": {
+      "schema": "WorkspaceInvite",
+      "description": "Email-based workspace invitations keyed by {workspaceId}__{emailLower}."
+    },
+    "/workspaces/{workspaceId}/posts/{postId}": {
+      "schema": "ContentPost",
+      "description": "Scheduled social media content items belonging to a workspace."
+    },
+    "/workspaces/{workspaceId}/importantDates/{dateId}": {
+      "schema": "ImportantDate",
+      "description": "Other Important Dates belonging to a workspace."
+    },
+    "/workspaces/{workspaceId}/ideas/{ideaId}": {
+      "schema": "BrainDumpIdea",
+      "description": "Idea Brain Dump items belonging to a workspace."
+    }
+  }
+}
